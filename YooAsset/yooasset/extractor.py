@@ -153,7 +153,7 @@ def extract_apk_assets(
     Returns:
         成功提取的文件数量
     """
-    apk_dir = output_dir / "Apk"
+    apk_dir = output_dir / "Local"
     apk_dir.mkdir(parents=True, exist_ok=True)
 
     buildin_catalogs: Dict[str, BuildinCatalog] = {}
