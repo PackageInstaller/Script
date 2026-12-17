@@ -1,10 +1,81 @@
-import json
+import argparse
 import base64
+import json
+import os
 import struct
 import sys
-from typing import Dict, List, Any, Optional, Union
 from dataclasses import dataclass
+from datetime import datetime
 from enum import IntEnum
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
+
+
+BINARY_MAGIC_LE = 0x0DE38942
+BINARY_MAGIC_BE = 0x4289E30D
+NULL_OFFSET = 0xFFFFFFFF
+ALT_NULL_OFFSET = 0xFFFFFFFE
+UNICODE_STRING_FLAG = 0x80000000
+DYNAMIC_STRING_FLAG = 0x40000000
+OFFSET_MASK = 0x3FFFFFFF
+
+INT_TYPENAME = "System.Int32"
+LONG_TYPENAME = "System.Int64"
+BOOL_TYPENAME = "System.Boolean"
+STRING_TYPENAME = "System.String"
+HASH128_TYPENAME = "UnityEngine.Hash128"
+ABRO_TYPENAME = (
+    "UnityEngine.ResourceManagement.ResourceProviders.AssetBundleRequestOptions"
+)
+PLRO_TYPENAME = (
+    "UnityEngine.ResourceManagement.ResourceProviders.ProviderLoadRequestOptions"
+)
+
+_INT_MATCH_NAMES = frozenset(
+    {
+        INT_TYPENAME,
+        f"mscorlib; {INT_TYPENAME}",
+        f"System.Private.CoreLib; {INT_TYPENAME}",
+    }
+)
+_LONG_MATCH_NAMES = frozenset(
+    {
+        LONG_TYPENAME,
+        f"mscorlib; {LONG_TYPENAME}",
+        f"System.Private.CoreLib; {LONG_TYPENAME}",
+    }
+)
+_BOOL_MATCH_NAMES = frozenset(
+    {
+        BOOL_TYPENAME,
+        f"mscorlib; {BOOL_TYPENAME}",
+        f"System.Private.CoreLib; {BOOL_TYPENAME}",
+    }
+)
+_STRING_MATCH_NAMES = frozenset(
+    {
+        STRING_TYPENAME,
+        f"mscorlib; {STRING_TYPENAME}",
+        f"System.Private.CoreLib; {STRING_TYPENAME}",
+    }
+)
+_HASH128_MATCH_NAMES = frozenset({f"UnityEngine.CoreModule; {HASH128_TYPENAME}"})
+_ABRO_MATCH_NAMES = frozenset({f"Unity.ResourceManager; {ABRO_TYPENAME}"})
+_PLRO_MATCH_NAMES = frozenset({f"Unity.ResourceManager; {PLRO_TYPENAME}"})
+
+_STRUCT_I16 = struct.Struct("<h")
+_STRUCT_U16 = struct.Struct("<H")
+_STRUCT_U32 = struct.Struct("<I")
+_STRUCT_I32 = struct.Struct("<i")
+_STRUCT_I64 = struct.Struct("<q")
+_STRUCT_U32x2 = struct.Struct("<2I")
+_STRUCT_U32x3 = struct.Struct("<3I")
+_STRUCT_U32x5 = struct.Struct("<5I")
+_STRUCT_I32x2 = struct.Struct("<2i")
+_STRUCT_I32x7 = struct.Struct("<7i")
+_STRUCT_COMMON_INFO = struct.Struct("<hBBi")
+_STRUCT_LOC_BIN = struct.Struct("<4Ii2I")
+_STRUCT_STR_REMAP = struct.Struct("<IH")
+_STRUCT_PLRO = struct.Struct("<B3xiI")
 
 
 class CatalogFileType(IntEnum):
@@ -16,7 +87,7 @@ class CatalogFileType(IntEnum):
 
 
 class ObjectType(IntEnum):
-    """序列化对象类型枚举（JSON格式）"""
+    """序列化对象类型枚举（JSON格式 V1 编码）"""
 
     AsciiString = 0
     UnicodeString = 1
@@ -28,28 +99,77 @@ class ObjectType(IntEnum):
     JsonObject = 7
 
 
-@dataclass
+class AssetLoadMode(IntEnum):
+    """AssetBundle加载模式"""
+
+    RequestedAssetAndDependencies = 0
+    AllPackedAssetsAndDependencies = 1
+
+
+class CacheProbeMode(IntEnum):
+    """AssetBundle缓存探测模式（Unity Addressables v3+）"""
+
+    CachedVersions = 0
+    IsVersionCached = 1
+
+
+@dataclass(frozen=True, slots=True)
+class Hash128:
+    """Unity Hash128 封装（可哈希，可直接作为资源键）"""
+
+    value: str = ""
+
+    def __str__(self) -> str:
+        return self.value
+
+    def to_dict(self) -> str:
+        return self.value
+
+
+@dataclass(frozen=True, slots=True)
+class TypeReference:
+    """JSON Catalog 中的 Type 引用（可哈希，可直接作为资源键）"""
+
+    clsid: str = ""
+
+    def __str__(self) -> str:
+        return self.clsid
+
+    def to_dict(self) -> Dict[str, str]:
+        return {"clsid": self.clsid}
+
+
+@dataclass(slots=True)
 class SerializedType:
     """序列化类型"""
 
-    assembly_name: str = ""
+    assembly_name: Optional[str] = None
     class_name: str = ""
 
-    def to_dict(self) -> Dict[str, str]:
+    def to_dict(self) -> Dict[str, Optional[str]]:
         return {"assembly_name": self.assembly_name, "class_name": self.class_name}
 
-    def get_assembly_short_name(self) -> str:
-        """获取程序集短名称（逗号前的部分）"""
-        if "," not in self.assembly_name:
-            return self.assembly_name
-        return self.assembly_name.split(",", 1)[0]
+    def get_assembly_short_name(self, version: int = 1) -> Optional[str]:
+        """获取程序集短名称（v1/v2 去除逗号后的版本信息，v3 直接使用简名或 None）"""
+        if self.assembly_name is None:
+            return None
+        if version <= 2:
+            if "," not in self.assembly_name:
+                return self.assembly_name
+            return self.assembly_name.split(",", 1)[0]
+        return self.assembly_name
 
-    def get_match_name(self) -> str:
-        """获取匹配名称（用于类型判断）"""
-        return f"{self.get_assembly_short_name()}; {self.class_name}"
+    def get_match_name(self, version: int = 1) -> str:
+        """获取匹配名称（兼容 bin v1/v2 完整程序集名及 bin v3 标准化类型名）"""
+        if not self.assembly_name:
+            return self.class_name
+        short_name = self.get_assembly_short_name(version)
+        if not short_name:
+            return self.class_name
+        return f"{short_name}; {self.class_name}"
 
 
-@dataclass
+@dataclass(slots=True)
 class ObjectInitializationData:
     """对象初始化数据"""
 
@@ -65,37 +185,223 @@ class ObjectInitializationData:
         }
 
 
-@dataclass
+@dataclass(slots=True)
+class ClassJsonObject:
+    """JSON 格式中未做专门结构化解析的 JsonObject 兜底对象"""
+
+    object_type: SerializedType
+    json_text: str = ""
+
+    def parse_json(self) -> Optional[Any]:
+        """尝试解析 json_text 为 Python 对象"""
+        if not self.json_text:
+            return None
+        try:
+            return json.loads(self.json_text)
+        except Exception:
+            return None
+
+    def to_dict(self) -> Dict[str, Any]:
+        parsed = self.parse_json()
+        result: Dict[str, Any] = {
+            "type": self.object_type.to_dict(),
+            "json_text": self.json_text,
+        }
+        if parsed is not None:
+            result["data"] = parsed
+        return result
+
+
+@dataclass(slots=True)
 class CommonInfo:
     """AssetBundleRequestOptions的通用信息"""
 
     timeout: int = 0
     redirect_limit: int = 0
     retry_count: int = 0
-    asset_load_mode: int = (
-        0  # 0=RequestedAssetAndDependencies, 1=AllPackedAssetsAndDependencies
-    )
+    asset_load_mode: AssetLoadMode = AssetLoadMode.RequestedAssetAndDependencies
     chunked_transfer: bool = False
     use_crc_for_cached_bundle: bool = False
     use_unity_web_request_for_local_bundles: bool = False
     clear_other_cached_versions_when_loaded: bool = False
-    version: int = 3  # 用于判断写入时包含哪些字段
+    cache_probe_mode: CacheProbeMode = CacheProbeMode.CachedVersions
+    version: int = 3  # 用于标识 JSON 中包含的字段版本（1/2/3）
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "timeout": self.timeout,
             "redirect_limit": self.redirect_limit,
             "retry_count": self.retry_count,
-            "asset_load_mode": self.asset_load_mode,
+            "asset_load_mode": int(self.asset_load_mode),
             "chunked_transfer": self.chunked_transfer,
             "use_crc_for_cached_bundle": self.use_crc_for_cached_bundle,
             "use_unity_web_request_for_local_bundles": self.use_unity_web_request_for_local_bundles,
             "clear_other_cached_versions_when_loaded": self.clear_other_cached_versions_when_loaded,
+            "cache_probe_mode": int(self.cache_probe_mode),
             "version": self.version,
         }
 
 
-@dataclass
+@dataclass(slots=True)
+class AssetBundleRequestOptions:
+    """AssetBundle 请求配置（对应 AddressablesTools.Classes.AssetBundleRequestOptions）"""
+
+    hash: str = ""
+    crc: int = 0
+    bundle_name: str = ""
+    bundle_size: int = 0
+    common_info: Optional[CommonInfo] = None
+
+    @property
+    def crc_hex(self) -> str:
+        return f"0x{self.crc:08x}"
+
+    @classmethod
+    def from_json_dict(cls, obj_data: Dict[str, Any]) -> "AssetBundleRequestOptions":
+        """从 JSON 字典构造 AssetBundleRequestOptions"""
+        chunked = obj_data.get("m_ChunkedTransfer")
+        load_mode = obj_data.get("m_AssetLoadMode")
+        use_crc = obj_data.get("m_UseCrcForCachedBundles")
+        if use_crc is None:
+            use_crc = obj_data.get("m_UseCrcForCachedBundle")
+        use_uwr = obj_data.get("m_UseUWRForLocalBundles")
+        clear_other = obj_data.get("m_ClearOtherCachedVersionsWhenLoaded")
+
+        if chunked is None:
+            common_info_version = 1
+        elif (
+            load_mode is None
+            and use_crc is None
+            and use_uwr is None
+            and clear_other is None
+        ):
+            common_info_version = 2
+        else:
+            common_info_version = 3
+
+        raw_probe_mode = obj_data.get("m_CacheProbeMode")
+        raw_crc = obj_data.get("m_Crc")
+        raw_size = obj_data.get("m_BundleSize")
+        raw_timeout = obj_data.get("m_Timeout")
+        raw_redirect = obj_data.get("m_RedirectLimit")
+        raw_retry = obj_data.get("m_RetryCount")
+
+        common_info = CommonInfo(
+            timeout=raw_timeout if raw_timeout is not None else 0,
+            redirect_limit=raw_redirect if raw_redirect is not None else 0,
+            retry_count=raw_retry if raw_retry is not None else 0,
+            asset_load_mode=(
+                AssetLoadMode.AllPackedAssetsAndDependencies
+                if load_mode == 1
+                else AssetLoadMode.RequestedAssetAndDependencies
+            ),
+            chunked_transfer=bool(chunked),
+            use_crc_for_cached_bundle=bool(use_crc),
+            use_unity_web_request_for_local_bundles=bool(use_uwr),
+            clear_other_cached_versions_when_loaded=bool(clear_other),
+            cache_probe_mode=(
+                CacheProbeMode.IsVersionCached
+                if raw_probe_mode == 1
+                else CacheProbeMode.CachedVersions
+            ),
+            version=common_info_version,
+        )
+
+        return cls(
+            hash=obj_data.get("m_Hash") or "",
+            crc=raw_crc if raw_crc is not None else 0,
+            bundle_name=obj_data.get("m_BundleName") or "",
+            bundle_size=raw_size if raw_size is not None else 0,
+            common_info=common_info,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "bundle_name": self.bundle_name,
+            "bundle_size": self.bundle_size,
+            "crc": self.crc_hex,
+            "hash": self.hash,
+            "common_info": self.common_info.to_dict() if self.common_info else None,
+        }
+
+
+@dataclass(slots=True)
+class ProviderLoadRequestOptions:
+    """ProviderLoadRequestOptions（Unity Addressables 通用加载选项）"""
+
+    ignore_failures: bool = False
+    web_request_timeout: int = 0
+    local_cache_path: Optional[str] = None
+
+    @classmethod
+    def from_json_dict(cls, obj_data: Dict[str, Any]) -> "ProviderLoadRequestOptions":
+        raw_timeout = obj_data.get("m_WebRequestTimeout")
+        return cls(
+            ignore_failures=bool(obj_data.get("m_IgnoreFailures") or False),
+            web_request_timeout=int(raw_timeout) if raw_timeout is not None else 0,
+            local_cache_path=obj_data.get("m_LocalCachePath"),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ignore_failures": self.ignore_failures,
+            "web_request_timeout": self.web_request_timeout,
+            "local_cache_path": self.local_cache_path,
+        }
+
+
+@dataclass(slots=True)
+class WrappedSerializedObject:
+    """带类型元信息的反序列化对象包装（对应 AddressablesTools.Catalog.WrappedSerializedObject）"""
+
+    object_type: SerializedType
+    obj: Any
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "type": self.object_type.to_dict(),
+            "object": _serialize_value(self.obj),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class UnknownSerializedObject:
+    """二进制格式中未内置解码器的自定义对象占位（保留类型与偏移信息）"""
+
+    assembly_name: Optional[str]
+    class_name: str
+    offset: int
+    is_default: bool = False
+
+    def __str__(self) -> str:
+        prefix = f"{self.assembly_name}; " if self.assembly_name else ""
+        return f"<{prefix}{self.class_name} @ 0x{self.offset:x}>"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "type": {
+                "assembly_name": self.assembly_name,
+                "class_name": self.class_name,
+            },
+            "offset": self.offset,
+            "is_default": self.is_default,
+        }
+
+
+def _serialize_value(value: Any) -> Any:
+    """将任意反序列化对象转换为可 JSON 序列化的结构"""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if hasattr(value, "to_dict"):
+        return value.to_dict()
+    if isinstance(value, dict):
+        return {str(k): _serialize_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_serialize_value(v) for v in value]
+    return str(value)
+
+
+@dataclass(slots=True)
 class AssetInfo:
     """资产信息（ResourceLocation）"""
 
@@ -103,67 +409,160 @@ class AssetInfo:
     provider_id: str
     primary_key: str  # 唯一标识
     dependency_hash_code: int = 0
-    dependency_key: Any = None  # 可以是任意类型：字符串、数字等
-    dependencies: Optional[List["AssetInfo"]] = None
+    dependency_key: Any = None  # JSON 格式使用：可以是字符串、整数、Hash128 等
+    dependencies: Optional[List["AssetInfo"]] = None  # 二进制格式使用：直接引用依赖列表
     bundle_name: str = ""
     bundle_size: int = 0
     crc: str = ""
     hash: str = ""
     resource_type: Optional[SerializedType] = None
-    data: Optional[Dict[str, Any]] = None
+    data: Any = None
     hash_code: int = 0
     common_info: Optional[CommonInfo] = None  # AssetBundleRequestOptions的CommonInfo
 
+    def apply_extra_data(self, obj_data: Any) -> None:
+        """统一应用反序列化后的扩展数据，提取 AssetBundleRequestOptions 便捷字段"""
+        self.data = obj_data
+        inner = (
+            obj_data.obj if isinstance(obj_data, WrappedSerializedObject) else obj_data
+        )
+        if isinstance(inner, AssetBundleRequestOptions):
+            self.bundle_name = inner.bundle_name
+            self.bundle_size = inner.bundle_size
+            self.crc = inner.crc_hex
+            self.hash = inner.hash
+            self.common_info = inner.common_info
+
+    def to_dict(self) -> Dict[str, Any]:
+        """转换为可 JSON 序列化的字典"""
+        asset_info: Dict[str, Any] = {
+            "internal_id": self.internal_id,
+            "provider_id": self.provider_id,
+            "primary_key": self.primary_key,
+            "dependency_hash_code": self.dependency_hash_code,
+            "dependency_key": (
+                str(self.dependency_key) if self.dependency_key is not None else None
+            ),
+            "bundle_name": self.bundle_name,
+            "bundle_size": self.bundle_size,
+            "crc": self.crc,
+            "hash": self.hash,
+            "hash_code": self.hash_code,
+            "resource_type": (
+                self.resource_type.to_dict() if self.resource_type else None
+            ),
+            "common_info": self.common_info.to_dict() if self.common_info else None,
+            "data": _serialize_value(self.data),
+        }
+        if self.dependencies:
+            asset_info["dependencies"] = [
+                {
+                    "internal_id": dep.internal_id,
+                    "provider_id": dep.provider_id,
+                    "primary_key": dep.primary_key,
+                }
+                for dep in self.dependencies
+            ]
+        return asset_info
+
 
 class BinaryReader:
-    """二进制读取器"""
+    """高性能二进制读取器（兼容 JSON V1 内部流与 Binary V1/V2/V3 Catalog）"""
 
-    def __init__(self, data: bytes):
-        self.data = data
+    def __init__(self, data: Union[bytes, bytearray, memoryview]):
+        self.data: bytes = data if isinstance(data, bytes) else bytes(data)
+        self._len = len(self.data)
         self.position = 0
         self.version = 1
-        self.string_cache: Dict[int, str] = {}
+
+        # 按类型分离缓存，避免同一偏移不同类型冲突
+        self.string_cache: Dict[Any, str] = {}
         self.offset_cache: Dict[int, List[int]] = {}
-        self.resource_cache: Dict[int, str] = {}
+        self.type_cache: Dict[int, SerializedType] = {}
+        self.common_info_cache: Dict[int, CommonInfo] = {}
+        self.abro_cache: Dict[int, AssetBundleRequestOptions] = {}
+        self.plro_cache: Dict[int, ProviderLoadRequestOptions] = {}
+        self.resource_cache: Dict[int, AssetInfo] = {}
+        self._json_type_cache: Dict[Tuple[str, str], Tuple[SerializedType, str]] = {}
 
     @property
     def pos(self) -> int:
         return self.position
 
     @pos.setter
-    def pos(self, value: int):
+    def pos(self, value: int) -> None:
         self.position = value
+
+    def _check_bounds(self, offset: int, length: int) -> None:
+        if offset < 0 or length < 0 or offset + length > self._len:
+            raise EOFError(
+                f"读取越界: offset={offset}, length={length}, buffer_len={self._len}"
+            )
 
     def read(self, length: int) -> bytes:
         """读取指定长度的字节"""
-        result = self.data[self.position : self.position + length]
-        self.position += length
-        return result
+        pos = self.position
+        end = pos + length
+        if length < 0 or pos < 0 or end > self._len:
+            raise EOFError(
+                f"读取越界: offset={pos}, length={length}, buffer_len={self._len}"
+            )
+        self.position = end
+        return self.data[pos:end]
 
     @property
     def u8(self) -> int:
         """读取无符号8位整数"""
-        return self.read(1)[0]
+        pos = self.position
+        if pos < 0 or pos >= self._len:
+            raise EOFError(f"读取越界: offset={pos}, length=1, buffer_len={self._len}")
+        self.position = pos + 1
+        return self.data[pos]
+
+    @property
+    def i16(self) -> int:
+        """读取有符号16位整数"""
+        pos = self.position
+        if pos < 0 or pos + 2 > self._len:
+            raise EOFError(f"读取越界: offset={pos}, length=2, buffer_len={self._len}")
+        self.position = pos + 2
+        return _STRUCT_I16.unpack_from(self.data, pos)[0]
 
     @property
     def u16(self) -> int:
         """读取无符号16位整数"""
-        return struct.unpack("<H", self.read(2))[0]
+        pos = self.position
+        if pos < 0 or pos + 2 > self._len:
+            raise EOFError(f"读取越界: offset={pos}, length=2, buffer_len={self._len}")
+        self.position = pos + 2
+        return _STRUCT_U16.unpack_from(self.data, pos)[0]
 
     @property
     def u32(self) -> int:
         """读取无符号32位整数"""
-        return struct.unpack("<I", self.read(4))[0]
+        pos = self.position
+        if pos < 0 or pos + 4 > self._len:
+            raise EOFError(f"读取越界: offset={pos}, length=4, buffer_len={self._len}")
+        self.position = pos + 4
+        return _STRUCT_U32.unpack_from(self.data, pos)[0]
 
     @property
     def i32(self) -> int:
         """读取有符号32位整数"""
-        return struct.unpack("<i", self.read(4))[0]
+        pos = self.position
+        if pos < 0 or pos + 4 > self._len:
+            raise EOFError(f"读取越界: offset={pos}, length=4, buffer_len={self._len}")
+        self.position = pos + 4
+        return _STRUCT_I32.unpack_from(self.data, pos)[0]
 
     @property
     def i64(self) -> int:
         """读取有符号64位整数"""
-        return struct.unpack("<q", self.read(8))[0]
+        pos = self.position
+        if pos < 0 or pos + 8 > self._len:
+            raise EOFError(f"读取越界: offset={pos}, length=8, buffer_len={self._len}")
+        self.position = pos + 8
+        return _STRUCT_I64.unpack_from(self.data, pos)[0]
 
     @property
     def bool_val(self) -> bool:
@@ -172,99 +571,316 @@ class BinaryReader:
 
     def str(self, length: int, encoding: str = "utf-8") -> str:
         """读取指定长度的字符串"""
-        return self.read(length).decode(encoding, errors="ignore")
+        return self.read(length).decode(encoding, errors="replace")
+
+    def read_string1(self) -> str:
+        """读取 1 字节长度前缀的 ASCII 字符串（V1 序列化格式）"""
+        length = self.u8
+        return self.read(length).decode("ascii", errors="replace")
+
+    def read_string4(self) -> str:
+        """读取 4 字节 int32 长度前缀的 ASCII 字符串（V1 序列化格式）"""
+        length = self.i32
+        return self.read(length).decode("ascii", errors="replace")
+
+    def read_string4_unicode(self) -> str:
+        """读取 4 字节 int32 字节长度前缀的 UTF-16LE 字符串（V1 序列化格式）"""
+        length = self.i32
+        return self.read(length).decode("utf-16le", errors="replace")
+
+    def decode_object_v1(self) -> Any:
+        """解码 JSON Catalog 内部二进制流中的序列化对象（对应 SerializedObjectDecoder.DecodeV1）"""
+        data = self.data
+        pos = self.position
+        total_len = self._len
+        if pos < 0 or pos >= total_len:
+            raise EOFError(f"读取越界: offset={pos}, length=1, buffer_len={total_len}")
+
+        raw_type = data[pos]
+        pos += 1
+
+        if raw_type == 0:  # ObjectType.AsciiString
+            if pos + 4 > total_len:
+                raise EOFError(
+                    f"读取越界: offset={pos}, length=4, buffer_len={total_len}"
+                )
+            length = _STRUCT_I32.unpack_from(data, pos)[0]
+            pos += 4
+            end = pos + length
+            if length < 0 or end > total_len:
+                raise EOFError(
+                    f"读取越界: offset={pos}, length={length}, buffer_len={total_len}"
+                )
+            self.position = end
+            return data[pos:end].decode("ascii", errors="replace")
+
+        if raw_type == 1:  # ObjectType.UnicodeString
+            if pos + 4 > total_len:
+                raise EOFError(
+                    f"读取越界: offset={pos}, length=4, buffer_len={total_len}"
+                )
+            length = _STRUCT_I32.unpack_from(data, pos)[0]
+            pos += 4
+            end = pos + length
+            if length < 0 or end > total_len:
+                raise EOFError(
+                    f"读取越界: offset={pos}, length={length}, buffer_len={total_len}"
+                )
+            self.position = end
+            return data[pos:end].decode("utf-16le", errors="replace")
+
+        if raw_type == 2:  # ObjectType.UInt16
+            if pos + 2 > total_len:
+                raise EOFError(
+                    f"读取越界: offset={pos}, length=2, buffer_len={total_len}"
+                )
+            self.position = pos + 2
+            return _STRUCT_U16.unpack_from(data, pos)[0]
+
+        if raw_type == 3:  # ObjectType.UInt32
+            if pos + 4 > total_len:
+                raise EOFError(
+                    f"读取越界: offset={pos}, length=4, buffer_len={total_len}"
+                )
+            self.position = pos + 4
+            return _STRUCT_U32.unpack_from(data, pos)[0]
+
+        if raw_type == 4:  # ObjectType.Int32
+            if pos + 4 > total_len:
+                raise EOFError(
+                    f"读取越界: offset={pos}, length=4, buffer_len={total_len}"
+                )
+            self.position = pos + 4
+            return _STRUCT_I32.unpack_from(data, pos)[0]
+
+        if raw_type == 5:  # ObjectType.Hash128
+            if pos >= total_len:
+                raise EOFError(
+                    f"读取越界: offset={pos}, length=1, buffer_len={total_len}"
+                )
+            length = data[pos]
+            pos += 1
+            end = pos + length
+            if end > total_len:
+                raise EOFError(
+                    f"读取越界: offset={pos}, length={length}, buffer_len={total_len}"
+                )
+            self.position = end
+            return Hash128(data[pos:end].decode("ascii", errors="replace"))
+
+        if raw_type == 6:  # ObjectType.Type
+            if pos >= total_len:
+                raise EOFError(
+                    f"读取越界: offset={pos}, length=1, buffer_len={total_len}"
+                )
+            length = data[pos]
+            pos += 1
+            end = pos + length
+            if end > total_len:
+                raise EOFError(
+                    f"读取越界: offset={pos}, length={length}, buffer_len={total_len}"
+                )
+            self.position = end
+            return TypeReference(data[pos:end].decode("ascii", errors="replace"))
+
+        if raw_type == 7:  # ObjectType.JsonObject
+            if pos >= total_len:
+                raise EOFError(
+                    f"读取越界: offset={pos}, length=1, buffer_len={total_len}"
+                )
+            asm_len = data[pos]
+            pos += 1
+            asm_end = pos + asm_len
+            if asm_end >= total_len:
+                raise EOFError(
+                    f"读取越界: offset={pos}, length={asm_len}, buffer_len={total_len}"
+                )
+            assembly_name = data[pos:asm_end].decode("ascii", errors="replace")
+
+            cls_len = data[asm_end]
+            pos = asm_end + 1
+            cls_end = pos + cls_len
+            if cls_end + 4 > total_len:
+                raise EOFError(
+                    f"读取越界: offset={pos}, length={cls_len}, buffer_len={total_len}"
+                )
+            class_name = data[pos:cls_end].decode("ascii", errors="replace")
+
+            json_len = _STRUCT_I32.unpack_from(data, cls_end)[0]
+            pos = cls_end + 4
+            json_end = pos + json_len
+            if json_len < 0 or json_end > total_len:
+                raise EOFError(
+                    f"读取越界: offset={pos}, length={json_len}, buffer_len={total_len}"
+                )
+            self.position = json_end
+            json_text = data[pos:json_end].decode("utf-16le", errors="replace")
+
+            type_key = (assembly_name, class_name)
+            cached_type = self._json_type_cache.get(type_key)
+            if cached_type is None:
+                serialized_type = SerializedType(
+                    assembly_name=assembly_name,
+                    class_name=class_name,
+                )
+                match_name = serialized_type.get_match_name(1)
+                cached_type = (serialized_type, match_name)
+                self._json_type_cache[type_key] = cached_type
+            else:
+                serialized_type, match_name = cached_type
+
+            if match_name in _ABRO_MATCH_NAMES:
+                try:
+                    parsed = json.loads(json_text)
+                except Exception:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    return WrappedSerializedObject(
+                        serialized_type,
+                        AssetBundleRequestOptions.from_json_dict(parsed),
+                    )
+            elif match_name in _PLRO_MATCH_NAMES:
+                try:
+                    parsed = json.loads(json_text)
+                except Exception:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    return WrappedSerializedObject(
+                        serialized_type,
+                        ProviderLoadRequestOptions.from_json_dict(parsed),
+                    )
+            return ClassJsonObject(serialized_type, json_text)
+
+        self.position = pos
+        return None
+
+    # ---- 以下随机访问方法均以显式 offset 读取，不破坏顺序读取游标 self.position ----
 
     def read_basic_string(self, offset: int, unicode: bool) -> str:
-        """读取基本字符串"""
-        self.pos = offset - 4
-        length = self.i32
-        data = self.read(length)
-        return data.decode("utf-16le" if unicode else "ascii", errors="ignore")
+        """读取基本字符串（长度存放在 offset - 4 处）"""
+        if offset < 4 or offset > self._len:
+            raise ValueError(f"无效的字符串偏移: {offset}")
+        length = _STRUCT_I32.unpack_from(self.data, offset - 4)[0]
+        end = offset + length
+        if length < 0 or end > self._len:
+            raise EOFError(
+                f"读取越界: offset={offset}, length={length}, buffer_len={self._len}"
+            )
+        return self.data[offset:end].decode(
+            "utf-16le" if unicode else "ascii", errors="replace"
+        )
 
-    def read_dynamic_string(self, offset: int, unicode: bool, sep: str) -> str:
-        """读取动态字符串"""
-        self.pos = offset
-        parts = []
+    def read_dynamic_string(self, offset: int, sep: str) -> str:
+        """读取动态拼接字符串链表"""
+        parts: List[str] = []
+        visited: Set[int] = set()
+        curr_offset = offset
 
         while True:
-            part_string_offset = self.u32
-            next_part_offset = self.u32
-            parts.append(self.read_encoded_string(part_string_offset))
+            if curr_offset in visited:
+                raise ValueError(f"检测到动态字符串链表循环引用: offset={curr_offset}")
+            visited.add(curr_offset)
 
-            if next_part_offset == 0xFFFFFFFF:
+            self._check_bounds(curr_offset, 8)
+            part_string_offset, next_part_offset = _STRUCT_U32x2.unpack_from(
+                self.data, curr_offset
+            )
+            part = self.read_encoded_string(part_string_offset)
+            parts.append(part if part is not None else "")
+
+            if next_part_offset == NULL_OFFSET:
                 break
-            self.pos = next_part_offset
+            curr_offset = next_part_offset & OFFSET_MASK
 
         if len(parts) == 1:
             return parts[0]
 
-        return sep.join(parts if self.version <= 1 else reversed(parts))
+        if self.version <= 1:
+            return sep.join(parts)
+        parts.reverse()
+        return sep.join(parts)
 
     def read_encoded_string(
         self, encoded_offset: int, sep: str = "\0"
     ) -> Optional[str]:
-        """读取编码字符串"""
-        if encoded_offset == 0xFFFFFFFF or encoded_offset == 0xFFFFFFFE:
+        """读取编码字符串（支持 ASCII / UTF-16LE / 动态分段字符串）"""
+        if encoded_offset == NULL_OFFSET or encoded_offset == ALT_NULL_OFFSET:
             return None
 
-        if encoded_offset in self.string_cache:
-            return self.string_cache[encoded_offset]
+        dynamic_string = (encoded_offset & DYNAMIC_STRING_FLAG) != 0 and sep != "\0"
+        cache_key: Any = (encoded_offset, sep) if dynamic_string else encoded_offset
+        cached = self.string_cache.get(cache_key)
+        if cached is not None:
+            return cached
 
-        unicode = (encoded_offset & 0x80000000) != 0
-        dynamic_string = (encoded_offset & 0x40000000) != 0 and sep != "\0"
-        offset = encoded_offset & 0x3FFFFFFF
+        unicode = (encoded_offset & UNICODE_STRING_FLAG) != 0
+        offset = encoded_offset & OFFSET_MASK
 
         if dynamic_string:
-            result = self.read_dynamic_string(offset, unicode, sep)
+            result = self.read_dynamic_string(offset, sep)
         else:
             result = self.read_basic_string(offset, unicode)
 
-        self.string_cache[encoded_offset] = result
+        self.string_cache[cache_key] = result
         return result
 
     def read_offset_array(self, offset: int) -> List[int]:
-        """读取偏移数组"""
-        if offset == 0xFFFFFFFF:
+        """读取 uint32 偏移数组（字节长度存放在 offset - 4 处）"""
+        if offset == NULL_OFFSET:
             return []
 
-        if offset in self.offset_cache:
-            return self.offset_cache[offset]
+        cached = self.offset_cache.get(offset)
+        if cached is not None:
+            return cached
 
-        self.pos = offset - 4
-        byte_size = self.i32
+        if offset < 4:
+            raise ValueError(f"无效的偏移数组位置: {offset}")
+        self._check_bounds(offset - 4, 4)
+        byte_size = _STRUCT_I32.unpack_from(self.data, offset - 4)[0]
 
-        if byte_size % 4 != 0:
-            raise ValueError("数组大小必须是4的倍数")
+        if byte_size < 0 or byte_size % 4 != 0:
+            raise ValueError(f"数组字节大小必须为非负且为4的倍数，实际值: {byte_size}")
 
+        self._check_bounds(offset, byte_size)
         elem_count = byte_size // 4
-        result = [self.u32 for _ in range(elem_count)]
+        if elem_count == 0:
+            result: List[int] = []
+        else:
+            result = list(struct.unpack_from(f"<{elem_count}I", self.data, offset))
 
         self.offset_cache[offset] = result
         return result
 
-    def read_serialized_type(self, offset: int) -> SerializedType | None:
-        """读取序列化类型"""
-        if offset == 0xFFFFFFFF:
+    def read_serialized_type(self, offset: int) -> Optional[SerializedType]:
+        """读取序列化类型（带缓存；v3 核心库类型的 assembly_name 为 None）"""
+        if offset == NULL_OFFSET:
             return None
 
-        self.pos = offset
-        assembly_name_offset = self.u32
-        class_name_offset = self.u32
+        cached = self.type_cache.get(offset)
+        if cached is not None:
+            return cached
 
-        return SerializedType(
-            assembly_name=self.read_encoded_string(assembly_name_offset, ".") or "",
+        self._check_bounds(offset, 8)
+        assembly_name_offset, class_name_offset = _STRUCT_U32x2.unpack_from(
+            self.data, offset
+        )
+
+        result = SerializedType(
+            assembly_name=self.read_encoded_string(assembly_name_offset, "."),
             class_name=self.read_encoded_string(class_name_offset, ".") or "",
         )
+        self.type_cache[offset] = result
+        return result
 
     def read_object_initialization_data(self, offset: int) -> ObjectInitializationData:
         """读取对象初始化数据"""
-        if offset == 0xFFFFFFFF:
+        if offset == NULL_OFFSET:
             return ObjectInitializationData()
 
-        self.pos = offset
-        id_offset = self.u32
-        object_type_offset = self.u32
-        data_offset = self.u32
+        self._check_bounds(offset, 12)
+        id_offset, object_type_offset, data_offset = _STRUCT_U32x3.unpack_from(
+            self.data, offset
+        )
 
         return ObjectInitializationData(
             id=self.read_encoded_string(id_offset) or "",
@@ -273,350 +889,440 @@ class BinaryReader:
         )
 
     def read_hash128(self, offset: int) -> str:
-        """读取Hash128，返回hex字符串
-        使用小端序打包 4 个 uint32
+        """读取 Unity Hash128 并返回 32 位小写十六进制字符串。
+
+        Unity 内存布局按小端序直接存储 16 字节（等同于按 <IIII 打包 4 个 uint32），
+        Hash128.ToString() 按原始字节序直接输出十六进制。
         """
-        if offset == 0 or offset == 0xFFFFFFFF:
+        if offset == 0 or offset == NULL_OFFSET:
             return ""
 
-        self.pos = offset
-        v0 = self.u32
-        v1 = self.u32
-        v2 = self.u32
-        v3 = self.u32
-
-        return struct.pack("<IIII", v0, v1, v2, v3).hex()
+        self._check_bounds(offset, 16)
+        return self.data[offset : offset + 16].hex()
 
     def read_common_info(self, offset: int) -> Optional[CommonInfo]:
-        """读取CommonInfo"""
-        if offset == 0 or offset == 0xFFFFFFFF:
+        """读取 AssetBundleRequestOptions.CommonInfo（带缓存）"""
+        if offset == 0 or offset == NULL_OFFSET:
             return None
 
-        self.pos = offset
-        timeout = struct.unpack("<h", self.read(2))[0]
-        redirect_limit = self.u8
-        retry_count = self.u8
-        flags = self.i32
+        cached = self.common_info_cache.get(offset)
+        if cached is not None:
+            return cached
 
-        return CommonInfo(
+        self._check_bounds(offset, 8)
+        timeout, redirect_limit, retry_count, flags = _STRUCT_COMMON_INFO.unpack_from(
+            self.data, offset
+        )
+
+        info = CommonInfo(
             timeout=timeout,
             redirect_limit=redirect_limit,
             retry_count=retry_count,
-            asset_load_mode=flags & 1,
+            asset_load_mode=(
+                AssetLoadMode.AllPackedAssetsAndDependencies
+                if (flags & 1) != 0
+                else AssetLoadMode.RequestedAssetAndDependencies
+            ),
             chunked_transfer=(flags & 2) != 0,
             use_crc_for_cached_bundle=(flags & 4) != 0,
             use_unity_web_request_for_local_bundles=(flags & 8) != 0,
             clear_other_cached_versions_when_loaded=(flags & 16) != 0,
+            cache_probe_mode=(
+                CacheProbeMode.IsVersionCached
+                if (flags & 32) != 0
+                else CacheProbeMode.CachedVersions
+            ),
             version=3,
         )
+        self.common_info_cache[offset] = info
+        return info
 
-    def read_asset_bundle_request_options(self, offset: int) -> Dict[str, Any]:
-        """读取AssetBundleRequestOptions"""
-        self.pos = offset
-        hash_offset = self.u32
-        bundle_name_offset = self.u32
-        crc = self.u32
-        bundle_size = self.u32
-        common_info_offset = self.u32
-        hash_value = self.read_hash128(hash_offset)
-        common_info = self.read_common_info(common_info_offset)
+    def read_asset_bundle_request_options(
+        self, offset: int
+    ) -> AssetBundleRequestOptions:
+        """读取 AssetBundleRequestOptions（带缓存）"""
+        cached = self.abro_cache.get(offset)
+        if cached is not None:
+            return cached
 
-        return {
-            "bundle_name": self.read_encoded_string(bundle_name_offset, "_") or "",
-            "bundle_size": bundle_size,
-            "crc": f"0x{crc:08x}",
-            "hash": hash_value,
-            "common_info": common_info,
-        }
+        self._check_bounds(offset, 20)
+        (
+            hash_offset,
+            bundle_name_offset,
+            crc,
+            bundle_size,
+            common_info_offset,
+        ) = _STRUCT_U32x5.unpack_from(self.data, offset)
+
+        result = AssetBundleRequestOptions(
+            hash=self.read_hash128(hash_offset),
+            crc=crc,
+            bundle_name=self.read_encoded_string(bundle_name_offset, "_") or "",
+            bundle_size=bundle_size,
+            common_info=self.read_common_info(common_info_offset),
+        )
+        self.abro_cache[offset] = result
+        return result
+
+    def read_provider_load_request_options(
+        self, offset: int
+    ) -> ProviderLoadRequestOptions:
+        """读取 ProviderLoadRequestOptions（带缓存）"""
+        cached = self.plro_cache.get(offset)
+        if cached is not None:
+            return cached
+
+        self._check_bounds(offset, 12)
+        ignore_failures, request_timeout, local_cache_path_offset = (
+            _STRUCT_PLRO.unpack_from(self.data, offset)
+        )
+        result = ProviderLoadRequestOptions(
+            ignore_failures=ignore_failures != 0,
+            web_request_timeout=request_timeout,
+            local_cache_path=self.read_encoded_string(local_cache_path_offset, "/"),
+        )
+        self.plro_cache[offset] = result
+        return result
 
     def decode_object(self, offset: int) -> Any:
-        """解码对象（V2格式）"""
-        if offset == 0xFFFFFFFF:
+        """解码二进制对象（兼容 Binary V1 / V2 / V3）"""
+        if offset == NULL_OFFSET:
             return None
 
-        self.pos = offset
-        type_name_offset = self.u32
-        object_offset = self.u32
+        self._check_bounds(offset, 8)
+        type_name_offset, object_offset = _STRUCT_U32x2.unpack_from(self.data, offset)
 
-        is_default_object = object_offset == 0xFFFFFFFF
-
-        if type_name_offset == 0:
+        is_default_object = object_offset == NULL_OFFSET
+        if type_name_offset == 0 or type_name_offset == NULL_OFFSET:
             return None
 
         serialized_type = self.read_serialized_type(type_name_offset)
         if not serialized_type:
             return None
 
-        match_name = serialized_type.get_match_name()
+        match_name = serialized_type.get_match_name(self.version)
 
-        if match_name == "mscorlib; System.Int32":
+        if match_name in _INT_MATCH_NAMES:
             if is_default_object:
                 return 0
-            self.pos = object_offset
-            return self.i32
+            self._check_bounds(object_offset, 4)
+            return _STRUCT_I32.unpack_from(self.data, object_offset)[0]
 
-        elif match_name == "mscorlib; System.Int64":
+        if match_name in _LONG_MATCH_NAMES:
             if is_default_object:
                 return 0
-            self.pos = object_offset
-            return self.i64
+            self._check_bounds(object_offset, 8)
+            return _STRUCT_I64.unpack_from(self.data, object_offset)[0]
 
-        elif match_name == "mscorlib; System.Boolean":
+        if match_name in _BOOL_MATCH_NAMES:
             if is_default_object:
                 return False
-            self.pos = object_offset
-            return self.bool_val
+            self._check_bounds(object_offset, 1)
+            return self.data[object_offset] != 0
 
-        elif match_name == "mscorlib; System.String":
+        if match_name in _STRING_MATCH_NAMES:
             if is_default_object:
                 return ""
-            self.pos = object_offset
-            string_offset = self.u32
-            sep = self.str(2, "utf-16le")
-            return self.read_encoded_string(string_offset, sep)
+            self._check_bounds(object_offset, 6)
+            string_offset, sep_code = _STRUCT_STR_REMAP.unpack_from(
+                self.data, object_offset
+            )
+            return self.read_encoded_string(string_offset, chr(sep_code))
 
-        elif match_name == "UnityEngine.CoreModule; UnityEngine.Hash128":
+        if match_name in _HASH128_MATCH_NAMES:
             if is_default_object:
                 return None
-            return self.read_hash128(object_offset)
+            return Hash128(self.read_hash128(object_offset))
 
-        elif (
-            match_name
-            == "Unity.ResourceManager; UnityEngine.ResourceManagement.ResourceProviders.AssetBundleRequestOptions"
-        ):
+        if match_name in _ABRO_MATCH_NAMES:
             if is_default_object:
                 return None
-            return self.read_asset_bundle_request_options(object_offset)
+            return WrappedSerializedObject(
+                serialized_type, self.read_asset_bundle_request_options(object_offset)
+            )
 
-        else:
-            return None
+        if match_name in _PLRO_MATCH_NAMES:
+            if is_default_object:
+                return None
+            return WrappedSerializedObject(
+                serialized_type,
+                self.read_provider_load_request_options(object_offset),
+            )
+
+        return UnknownSerializedObject(
+            assembly_name=serialized_type.assembly_name,
+            class_name=serialized_type.class_name,
+            offset=object_offset,
+            is_default=is_default_object,
+        )
 
 
 class UnityCatalogReader:
-    """Unity Addressables Catalog读取器"""
+    """Unity Addressables Catalog 读取器（支持 JSON v1-v3 与 Binary v1-v3）"""
 
-    def __init__(self, catalog_data: Union[str, bytes]):
+    def __init__(
+        self,
+        catalog_data: Union[str, os.PathLike, bytes, bytearray],
+        verbose: bool = True,
+    ):
         """
-        初始化catalog读取器
+        初始化 catalog 读取器
 
         Args:
-            catalog_data: catalog文件路径（str）或字节流数据（bytes），支持JSON和二进制格式
+            catalog_data: catalog 文件路径（str / PathLike）或字节流数据（bytes），支持 JSON 和二进制格式
+            verbose: 是否输出解析进度日志
         """
-        self.catalog_path = catalog_data if isinstance(catalog_data, str) else None
-        self.catalog_bytes = catalog_data if isinstance(catalog_data, bytes) else None
-        self.locator_id = ""
-        self.build_result_hash = ""
-        self.version = 1
+        if isinstance(catalog_data, (bytes, bytearray)):
+            self.catalog_path: Optional[str] = None
+            self.catalog_bytes: Optional[bytes] = bytes(catalog_data)
+        elif isinstance(catalog_data, (str, os.PathLike)):
+            self.catalog_path = os.fspath(catalog_data)
+            self.catalog_bytes = None
+        else:
+            raise TypeError(
+                f"catalog_data 必须是路径或字节流，收到: {type(catalog_data).__name__}"
+            )
+
+        self.verbose = verbose
+        self.file_type: CatalogFileType = CatalogFileType.NONE
+        self.locator_id: str = ""
+        self.build_result_hash: str = ""
+        self.version: int = 0
+        self.write_compact: bool = False
         self.instance_provider_data: Optional[ObjectInitializationData] = None
         self.scene_provider_data: Optional[ObjectInitializationData] = None
         self.resource_provider_data: List[ObjectInitializationData] = []
         self.resources: Dict[Any, List[AssetInfo]] = {}
 
-        file_type = self._detect_file_type()
+        file_type, detail = self._detect_file_type_with_detail()
+        self.file_type = file_type
 
         if file_type == CatalogFileType.JSON:
-            print("json格式catalog文件")
+            self._log("json格式catalog文件")
             self._load_json_catalog()
         elif file_type == CatalogFileType.BINARY:
-            print("二进制格式catalog文件")
+            self._log("二进制格式catalog文件")
             self._load_binary_catalog()
         else:
-            raise ValueError(f"不支持的catalog文件类型")
+            raise ValueError(detail or "不支持的catalog文件类型")
+
+    def _log(self, msg: str) -> None:
+        if self.verbose:
+            print(msg)
+
+    @staticmethod
+    def _inspect_header_bytes(head: bytes) -> Tuple[CatalogFileType, str]:
+        """检查文件头部字节判断 Catalog 类型"""
+        if len(head) < 4:
+            return CatalogFileType.NONE, "catalog数据长度不足4字节"
+
+        magic = _STRUCT_U32.unpack_from(head, 0)[0]
+        if magic == BINARY_MAGIC_LE or magic == BINARY_MAGIC_BE:
+            return CatalogFileType.BINARY, ""
+
+        if head.startswith(b"UnityFS"):
+            return (
+                CatalogFileType.NONE,
+                "检测到 UnityFS AssetBundle 文件，请先提取其中的 TextAsset 后再解析",
+            )
+
+        # 跳过可选的 UTF-8 BOM 和前导空白后检查是否为 JSON 对象 '{'
+        idx = 3 if head.startswith(b"\xef\xbb\xbf") else 0
+        while idx < len(head) and head[idx] in (0x20, 0x09, 0x0D, 0x0A):
+            idx += 1
+
+        if idx < len(head) and head[idx] == ord("{"):
+            return CatalogFileType.JSON, ""
+
+        return (
+            CatalogFileType.NONE,
+            "不支持的catalog文件类型（既非二进制格式也非JSON对象）",
+        )
+
+    def _detect_file_type_with_detail(self) -> Tuple[CatalogFileType, str]:
+        try:
+            if self.catalog_bytes is not None:
+                return self._inspect_header_bytes(self.catalog_bytes[:1024])
+            assert self.catalog_path is not None
+            with open(self.catalog_path, "rb") as f:
+                head = f.read(1024)
+            return self._inspect_header_bytes(head)
+        except OSError as e:
+            return CatalogFileType.NONE, f"读取catalog文件失败: {e}"
 
     def _detect_file_type(self) -> CatalogFileType:
         """检测catalog文件类型"""
-        try:
-            if self.catalog_bytes:
-                if len(self.catalog_bytes) < 4:
-                    return CatalogFileType.NONE
-                magic = struct.unpack("<I", self.catalog_bytes[:4])[0]
-                if magic == 0x0DE38942 or magic == 0x4289E30D:
-                    return CatalogFileType.BINARY
-                else:
-                    return CatalogFileType.JSON
-            else:
-                with open(self.catalog_path, "rb") as f:
-                    data = f.read(4)
-                    magic = struct.unpack("<I", data)[0]
-                    if magic == 0x0DE38942 or magic == 0x4289E30D:
-                        return CatalogFileType.BINARY
-                    else:
-                        return CatalogFileType.JSON
+        return self._detect_file_type_with_detail()[0]
 
-        except Exception:
-            return CatalogFileType.NONE
-
-    def _load_json_catalog(self):
+    def _load_json_catalog(self) -> None:
         """加载JSON格式的catalog文件"""
-        if self.catalog_bytes:
-            json_str = self.catalog_bytes.decode("utf-8")
+        if self.catalog_bytes is not None:
+            json_str = self.catalog_bytes.decode("utf-8-sig")
             catalog_data = json.loads(json_str)
         else:
-            with open(self.catalog_path, "r", encoding="utf-8") as f:
+            assert self.catalog_path is not None
+            with open(self.catalog_path, "r", encoding="utf-8-sig") as f:
                 catalog_data = json.load(f)
 
-        self.locator_id = catalog_data.get("m_LocatorId", "")
-        self.build_result_hash = catalog_data.get("m_BuildResultHash", "")
+        self.locator_id = catalog_data.get("m_LocatorId") or ""
+        self.build_result_hash = catalog_data.get("m_BuildResultHash") or ""
         self.version = 0
 
-        print(f"Catalog版本: {self.version}")
-        print(f"定位器ID: {self.locator_id}")
+        self._log(f"Catalog版本: {self.version}")
+        self._log(f"定位器ID: {self.locator_id}")
 
         self._parse_json_provider_data(catalog_data)
         self._parse_json_resources(catalog_data)
 
-    def _parse_json_provider_data(self, catalog_data: Dict[str, Any]):
-        """解析JSON格式的Provider数据"""
-        instance_data = catalog_data.get("m_InstanceProviderData", {})
-        if instance_data:
-            obj_type_data = instance_data.get("m_ObjectType", {})
-            self.instance_provider_data = ObjectInitializationData(
-                id=instance_data.get("m_Id", ""),
-                object_type=(
-                    SerializedType(
-                        assembly_name=obj_type_data.get("m_AssemblyName", ""),
-                        class_name=obj_type_data.get("m_ClassName", ""),
-                    )
-                    if obj_type_data
-                    else None
-                ),
-                data=instance_data.get("m_Data", ""),
-            )
-        scene_data = catalog_data.get("m_SceneProviderData", {})
-        if scene_data:
-            obj_type_data = scene_data.get("m_ObjectType", {})
-            self.scene_provider_data = ObjectInitializationData(
-                id=scene_data.get("m_Id", ""),
-                object_type=(
-                    SerializedType(
-                        assembly_name=obj_type_data.get("m_AssemblyName", ""),
-                        class_name=obj_type_data.get("m_ClassName", ""),
-                    )
-                    if obj_type_data
-                    else None
-                ),
-                data=scene_data.get("m_Data", ""),
-            )
-
-        resource_providers = catalog_data.get("m_ResourceProviderData", [])
-        for provider_data in resource_providers:
-            obj_type_data = provider_data.get("m_ObjectType", {})
-            self.resource_provider_data.append(
-                ObjectInitializationData(
-                    id=provider_data.get("m_Id", ""),
-                    object_type=(
-                        SerializedType(
-                            assembly_name=obj_type_data.get("m_AssemblyName", ""),
-                            class_name=obj_type_data.get("m_ClassName", ""),
-                        )
-                        if obj_type_data
-                        else None
-                    ),
-                    data=provider_data.get("m_Data", ""),
+    @staticmethod
+    def _parse_json_object_init_data(
+        raw: Optional[Dict[str, Any]],
+    ) -> Optional[ObjectInitializationData]:
+        if not raw:
+            return None
+        obj_type_data = raw.get("m_ObjectType")
+        return ObjectInitializationData(
+            id=raw.get("m_Id") or "",
+            object_type=(
+                SerializedType(
+                    assembly_name=obj_type_data.get("m_AssemblyName"),
+                    class_name=obj_type_data.get("m_ClassName") or "",
                 )
-            )
+                if obj_type_data
+                else None
+            ),
+            data=raw.get("m_Data") or "",
+        )
 
-    def _parse_json_resources(self, catalog_data: Dict[str, Any]):
+    def _parse_json_provider_data(self, catalog_data: Dict[str, Any]) -> None:
+        """解析JSON格式的Provider数据"""
+        self.instance_provider_data = self._parse_json_object_init_data(
+            catalog_data.get("m_InstanceProviderData")
+        )
+        self.scene_provider_data = self._parse_json_object_init_data(
+            catalog_data.get("m_SceneProviderData")
+        )
+
+        self.resource_provider_data = []
+        for provider_data in catalog_data.get("m_ResourceProviderData") or []:
+            parsed = self._parse_json_object_init_data(provider_data)
+            if parsed is not None:
+                self.resource_provider_data.append(parsed)
+
+    def _parse_json_resources(self, catalog_data: Dict[str, Any]) -> None:
         """解析JSON格式的资源数据"""
-        key_data = base64.b64decode(catalog_data["m_KeyDataString"])
-        entry_data = base64.b64decode(catalog_data["m_EntryDataString"])
-        extra_data = base64.b64decode(catalog_data["m_ExtraDataString"])
-        bucket_data = base64.b64decode(catalog_data["m_BucketDataString"])
+        key_data = base64.b64decode(catalog_data.get("m_KeyDataString") or "")
+        entry_data = base64.b64decode(catalog_data.get("m_EntryDataString") or "")
+        extra_data = base64.b64decode(catalog_data.get("m_ExtraDataString") or "")
+        bucket_data = base64.b64decode(catalog_data.get("m_BucketDataString") or "")
 
         kds = BinaryReader(key_data)
         eds = BinaryReader(entry_data)
         xds = BinaryReader(extra_data)
         bds = BinaryReader(bucket_data)
 
-        bucket_count = bds.u32
-        buckets = []
-        for _ in range(bucket_count):
-            offset = bds.i32
-            entry_count = bds.i32
-            entries = [bds.i32 for _ in range(entry_count)]
-            buckets.append({"offset": offset, "entries": entries})
+        # 解析 Bucket 数据
+        buckets: List[Tuple[int, List[int]]] = []
+        if len(bucket_data) >= 4:
+            bucket_count = bds.i32
+            b_pos = bds.pos
+            b_view = bds.data
+            for _ in range(bucket_count):
+                offset, entry_count = _STRUCT_I32x2.unpack_from(b_view, b_pos)
+                b_pos += 8
+                if entry_count > 0:
+                    entries = list(
+                        struct.unpack_from(f"<{entry_count}i", b_view, b_pos)
+                    )
+                    b_pos += entry_count * 4
+                else:
+                    entries = []
+                buckets.append((offset, entries))
+            bds.pos = b_pos
 
-        key_count = kds.u32
-        keys = []
-        for i in range(key_count):
-            if i < len(buckets):
-                kds.pos = buckets[i]["offset"]
+        # 解析 Key 数据（使用完整的 DecodeV1）
+        keys: List[Any] = []
+        if len(key_data) >= 4:
+            key_count = kds.i32
+            for i in range(key_count):
+                if i < len(buckets):
+                    kds.pos = buckets[i][0]
+                key_val = kds.decode_object_v1()
+                if key_val is None:
+                    key_val = f"key_{i}"
+                keys.append(key_val)
 
-            obj_type = kds.u8
-            if obj_type == 0:  # ASCII string
-                keys.append(kds.str(kds.u32))
-            elif obj_type == 1:  # Unicode string
-                keys.append(kds.str(kds.u32, "utf-16le"))
-            elif obj_type in (2, 3, 4):  # 数字类型
-                keys.append(str(kds.u32 if obj_type in (2, 3) else kds.i32))
-            else:
-                keys.append(f"key_{len(keys)}")
+        internal_ids: List[str] = catalog_data.get("m_InternalIds") or []
+        internal_id_prefixes: List[str] = catalog_data.get("m_InternalIdPrefixes") or []
+        self.write_compact = len(internal_id_prefixes) > 0
+        provider_ids: List[str] = catalog_data.get("m_ProviderIds") or []
 
-        internal_ids = catalog_data["m_InternalIds"]
-        internal_id_prefixes = catalog_data.get("m_InternalIdPrefixes", [])
-        provider_ids = catalog_data["m_ProviderIds"]
-
-        resource_types = []
-        for rt_data in catalog_data.get("m_resourceTypes", []):
-            resource_types.append(
-                SerializedType(
-                    assembly_name=rt_data.get("m_AssemblyName", ""),
-                    class_name=rt_data.get("m_ClassName", ""),
-                )
+        resource_types: List[SerializedType] = [
+            SerializedType(
+                assembly_name=rt_data.get("m_AssemblyName"),
+                class_name=rt_data.get("m_ClassName") or "",
             )
+            for rt_data in (catalog_data.get("m_resourceTypes") or [])
+        ]
 
-        legacy_keys = catalog_data.get("m_Keys", None)
+        legacy_keys: Optional[List[str]] = catalog_data.get("m_Keys", None)
 
-        entry_count = eds.u32
-        print(f"找到 {entry_count} 个资源组")
+        entry_count = eds.i32 if len(entry_data) >= 4 else 0
+        self._log(f"找到 {entry_count} 个资源组")
 
-        locations = []
+        locations: List[AssetInfo] = []
+        has_prefixes = bool(internal_id_prefixes)
+        prefix_count = len(internal_id_prefixes)
+        internal_id_count = len(internal_ids)
+        provider_id_count = len(provider_ids)
+        key_total = len(keys)
+        legacy_key_count = len(legacy_keys) if legacy_keys is not None else 0
+        resource_type_count = len(resource_types)
+
+        e_pos = eds.pos
+        e_view = eds.data
+        extra_len = len(extra_data)
+        extra_cache: Dict[int, Any] = {}
         for i in range(entry_count):
-            ii = eds.i32  # internal_id index
-            pi = eds.i32  # provider_id index
-            dki = eds.i32  # dependency_key index
-            dh = eds.i32  # dependency hash
-            di = eds.i32  # data index
-            pk = eds.i32  # primary_key index
-            rt = eds.i32  # resource_type index
+            ii, pi, dki, dh, di, pk, rt = _STRUCT_I32x7.unpack_from(e_view, e_pos)
+            e_pos += 28
+
+            internal_id = internal_ids[ii] if 0 <= ii < internal_id_count else ""
+            if has_prefixes:
+                split_idx = internal_id.find("#")
+                if split_idx > 0:
+                    prefix_str = internal_id[:split_idx]
+                    if prefix_str.isascii() and prefix_str.isdigit():
+                        prefix_idx = int(prefix_str)
+                        if prefix_idx < prefix_count:
+                            internal_id = (
+                                internal_id_prefixes[prefix_idx]
+                                + internal_id[split_idx + 1 :]
+                            )
+
+            provider_id = provider_ids[pi] if 0 <= pi < provider_id_count else ""
+
+            if legacy_keys is not None:
+                raw_pk: Any = (
+                    legacy_keys[pk] if 0 <= pk < legacy_key_count else f"key_{i}"
+                )
+            else:
+                raw_pk = keys[pk] if 0 <= pk < key_total else f"key_{i}"
+            primary_key = raw_pk if isinstance(raw_pk, str) else str(raw_pk)
+
+            dependency_key = keys[dki] if 0 <= dki < key_total else None
+            resource_type = (
+                resource_types[rt] if 0 <= rt < resource_type_count else None
+            )
 
             obj_data = None
-            if di >= 0:
-                xds.pos = di
-                obj_type = xds.u8
-                if obj_type == 7:  # JSON object
-                    assembly_name = xds.str(xds.u8)
-                    class_name = xds.str(xds.u8)
-                    json_str = xds.str(xds.i32, "utf-16le")
-                    try:
-                        obj_data = json.loads(json_str)
-                    except:
-                        obj_data = {}
-            internal_id = internal_ids[ii] if ii < len(internal_ids) else ""
-            if internal_id_prefixes and "#" in internal_id:
-                split_idx = internal_id.index("#")
-                try:
-                    prefix_idx = int(internal_id[:split_idx])
-                    if prefix_idx < len(internal_id_prefixes):
-                        internal_id = (
-                            internal_id_prefixes[prefix_idx]
-                            + internal_id[split_idx + 1 :]
-                        )
-                except:
-                    pass
-
-            provider_id = provider_ids[pi] if pi < len(provider_ids) else ""
-            if legacy_keys:
-                primary_key = legacy_keys[pk] if pk < len(legacy_keys) else f"key_{i}"
-            else:
-                primary_key = keys[pk] if pk < len(keys) else f"key_{i}"
-
-            dependency_key = keys[dki] if dki >= 0 and dki < len(keys) else None
-            resource_type = (
-                resource_types[rt] if rt >= 0 and rt < len(resource_types) else None
-            )
-
-            hash_code = hash(internal_id) * 31 + hash(provider_id)
+            if 0 <= di < extra_len:
+                if di in extra_cache:
+                    obj_data = extra_cache[di]
+                else:
+                    xds.pos = di
+                    obj_data = xds.decode_object_v1()
+                    extra_cache[di] = obj_data
 
             asset = AssetInfo(
                 internal_id=internal_id,
@@ -624,79 +1330,53 @@ class UnityCatalogReader:
                 primary_key=primary_key,
                 dependency_hash_code=dh,
                 dependency_key=dependency_key,
+                dependencies=None,
                 resource_type=resource_type,
-                hash_code=hash_code,
+                hash_code=hash(internal_id) * 31 + hash(provider_id),
             )
-            if obj_data and isinstance(obj_data, dict):
-                asset.bundle_name = obj_data.get("m_BundleName", "")
-                asset.bundle_size = obj_data.get("m_BundleSize", 0)
-                asset.crc = f"0x{obj_data.get('m_Crc', 0):08x}"
-                asset.hash = obj_data.get("m_Hash", "")
-                asset.data = obj_data
-                # CommonInfo version 判断逻辑
-                if obj_data.get("m_ChunkedTransfer") is None:
-                    common_info_version = 1
-                elif (
-                    obj_data.get("m_AssetLoadMode") is None
-                    and obj_data.get("m_UseCrcForCachedBundles") is None
-                    and obj_data.get("m_UseUWRForLocalBundles") is None
-                    and obj_data.get("m_ClearOtherCachedVersionsWhenLoaded") is None
-                ):
-                    common_info_version = 2
-                else:
-                    common_info_version = 3
-                asset.common_info = CommonInfo(
-                    timeout=obj_data.get("m_Timeout", 0),
-                    redirect_limit=obj_data.get("m_RedirectLimit", 0),
-                    retry_count=obj_data.get("m_RetryCount", 0),
-                    asset_load_mode=obj_data.get("m_AssetLoadMode", 0),
-                    chunked_transfer=obj_data.get("m_ChunkedTransfer", False),
-                    use_crc_for_cached_bundle=obj_data.get(
-                        "m_UseCrcForCachedBundles", False
-                    ),
-                    use_unity_web_request_for_local_bundles=obj_data.get(
-                        "m_UseUWRForLocalBundles", False
-                    ),
-                    clear_other_cached_versions_when_loaded=obj_data.get(
-                        "m_ClearOtherCachedVersionsWhenLoaded", False
-                    ),
-                    version=common_info_version,
-                )
+            if obj_data is not None:
+                asset.apply_extra_data(obj_data)
 
             locations.append(asset)
+        eds.pos = e_pos
 
+        location_count = len(locations)
         self.resources = {}
-        for i, bucket in enumerate(buckets):
-            if i < len(keys):
+        for i, (_, bucket_entries) in enumerate(buckets):
+            if i < key_total:
                 bucket_key = keys[i]
-                bucket_locations = []
-                for entry_idx in bucket["entries"]:
-                    if entry_idx < len(locations):
-                        bucket_locations.append(locations[entry_idx])
-                if bucket_locations:
-                    self.resources[bucket_key] = bucket_locations
+                bucket_locations = [
+                    locations[entry_idx]
+                    for entry_idx in bucket_entries
+                    if 0 <= entry_idx < location_count
+                ]
+                self.resources[bucket_key] = bucket_locations
 
         total_locations = sum(len(locs) for locs in self.resources.values())
-        print(
+        self._log(
             f"解析完成，共 {len(self.resources)} 个资源键，{total_locations} 个资源位置"
         )
 
-    def _load_binary_catalog(self):
-        """加载二进制格式的catalog文件"""
-        if self.catalog_bytes:
+    def _load_binary_catalog(self) -> None:
+        """加载二进制格式的catalog文件（支持 v1 / v2 / v3）"""
+        if self.catalog_bytes is not None:
             binary_data = self.catalog_bytes
         else:
-
+            assert self.catalog_path is not None
             with open(self.catalog_path, "rb") as f:
                 binary_data = f.read()
 
         reader = BinaryReader(binary_data)
 
-        signature = reader.read(4)
-        version = reader.u32
+        magic = reader.u32
+        if magic == BINARY_MAGIC_BE:
+            raise NotImplementedError("不支持大端序二进制catalog文件")
+        if magic != BINARY_MAGIC_LE:
+            raise ValueError(f"无效的二进制catalog魔数: 0x{magic:08x}")
 
-        if version not in (1, 2):
-            raise ValueError(f"不支持的二进制版本: {version}")
+        version = reader.i32
+        if version < 1 or version > 3:
+            raise ValueError(f"不支持的二进制版本: {version} (仅支持版本 1-3)")
 
         reader.version = version
 
@@ -706,20 +1386,24 @@ class UnityCatalogReader:
         scene_provider_offset = reader.u32
         init_objects_array_offset = reader.u32
 
-        # 版本1的某些子版本没有BuildResultHashOffset
-        if version == 1 and keys_offset == 32:
-            build_result_hash_offset = 0xFFFFFFFF
+        # 版本 1 的早期子版本（如 1.21.18）头部仅 32 字节，不含 BuildResultHashOffset
+        if version == 1 and keys_offset == 0x20:
+            build_result_hash_offset = NULL_OFFSET
         else:
             build_result_hash_offset = reader.u32
 
-        self.locator_id = reader.read_encoded_string(id_offset) or ""
+        self.locator_id = (
+            "" if id_offset == 0 else (reader.read_encoded_string(id_offset) or "")
+        )
         self.build_result_hash = (
-            reader.read_encoded_string(build_result_hash_offset) or ""
+            ""
+            if build_result_hash_offset == 0
+            else (reader.read_encoded_string(build_result_hash_offset) or "")
         )
         self.version = version
 
-        print(f"Catalog版本: {version}")
-        print(f"定位器ID: {self.locator_id}")
+        self._log(f"Catalog版本: {version}")
+        self._log(f"定位器ID: {self.locator_id}")
 
         self.instance_provider_data = reader.read_object_initialization_data(
             instance_provider_offset
@@ -729,78 +1413,88 @@ class UnityCatalogReader:
         )
 
         resource_provider_offsets = reader.read_offset_array(init_objects_array_offset)
-        self.resource_provider_data = []
-        for rp_offset in resource_provider_offsets:
-            self.resource_provider_data.append(
-                reader.read_object_initialization_data(rp_offset)
-            )
+        self.resource_provider_data = [
+            reader.read_object_initialization_data(rp_offset)
+            for rp_offset in resource_provider_offsets
+        ]
 
         self._parse_binary_resources(reader, keys_offset)
 
-    def _decode_binary_object_v2(self, reader: BinaryReader, offset: int) -> Any:
-        """解码二进制对象（V2格式），用于解码key等"""
+    def _decode_binary_object(self, reader: BinaryReader, offset: int) -> Any:
+        """解码二进制对象（兼容 v1/v2/v3）"""
         return reader.decode_object(offset)
 
-    def _parse_binary_resources(self, reader: BinaryReader, keys_offset: int):
+    # 兼容旧方法名
+    _decode_binary_object_v2 = _decode_binary_object
+
+    def _parse_binary_resources(self, reader: BinaryReader, keys_offset: int) -> None:
         key_location_offsets = reader.read_offset_array(keys_offset)
+        if len(key_location_offsets) % 2 != 0:
+            raise ValueError(
+                f"资源键偏移表长度必须为偶数，实际值: {len(key_location_offsets)}"
+            )
+
         total_groups = len(key_location_offsets) // 2
-        print(f"找到 {total_groups} 个资源组")
+        self._log(f"找到 {total_groups} 个资源组")
 
         self.resources = {}
         total_locations = 0
 
         for i in range(0, len(key_location_offsets), 2):
             group_index = i // 2
-
             try:
                 key_offset = key_location_offsets[i]
                 location_list_offset = key_location_offsets[i + 1]
 
-                key = self._decode_binary_object_v2(reader, key_offset)
+                key = reader.decode_object(key_offset)
                 if key is None:
                     key = f"key_{group_index}"
 
                 location_offsets = reader.read_offset_array(location_list_offset)
-                locations = []
+                locations: List[AssetInfo] = []
 
                 for location_offset in location_offsets:
                     try:
                         location = self._read_binary_resource_location(
                             reader, location_offset
                         )
-                        if location:
+                        if location is not None:
                             locations.append(location)
                     except Exception as e:
-                        continue
+                        self._log(
+                            f"警告: 解析资源位置失败 (group={group_index}, offset=0x{location_offset:x}): {e}"
+                        )
 
-                if locations:
-                    self.resources[key] = locations
-                    total_locations += len(locations)
-
+                self.resources[key] = locations
+                total_locations += len(locations)
             except Exception as e:
-                print(f"处理资源组 {group_index} 失败: {e}")
-                continue
+                self._log(f"处理资源组 {group_index} 失败: {e}")
 
-        print(
+        self._log(
             f"解析完成，共 {len(self.resources)} 个资源键，{total_locations} 个资源位置"
         )
 
     def _read_binary_resource_location(
         self, reader: BinaryReader, offset: int
     ) -> Optional[AssetInfo]:
-        """读取二进制格式的资源位置，返回AssetInfo对象"""
-        if offset in reader.resource_cache:
-            return reader.resource_cache[offset]
+        """读取二进制格式的资源位置，返回 AssetInfo 对象"""
+        if offset == NULL_OFFSET:
+            return None
 
-        reader.pos = offset
+        cached = reader.resource_cache.get(offset)
+        if cached is not None:
+            return cached
 
-        primary_key_offset = reader.u32
-        internal_id_offset = reader.u32
-        provider_id_offset = reader.u32
-        dependencies_offset = reader.u32
-        dependency_hash_code = reader.i32
-        data_offset = reader.u32
-        type_offset = reader.u32
+        reader._check_bounds(offset, 28)
+        (
+            primary_key_offset,
+            internal_id_offset,
+            provider_id_offset,
+            dependencies_offset,
+            dependency_hash_code,
+            data_offset,
+            type_offset,
+        ) = _STRUCT_LOC_BIN.unpack_from(reader.data, offset)
 
         primary_key = (
             reader.read_encoded_string(primary_key_offset, "/") or f"res_{offset}"
@@ -809,157 +1503,90 @@ class UnityCatalogReader:
         provider_id = reader.read_encoded_string(provider_id_offset, ".") or ""
         resource_type = reader.read_serialized_type(type_offset)
         data = reader.decode_object(data_offset)
-        hash_code = hash(internal_id) * 31 + hash(provider_id)
 
+        dependencies: List[AssetInfo] = []
         asset = AssetInfo(
             internal_id=internal_id,
             provider_id=provider_id,
             primary_key=primary_key,
             dependency_hash_code=dependency_hash_code,
+            dependency_key=None,
+            dependencies=dependencies,
             resource_type=resource_type,
-            hash_code=hash_code,
+            hash_code=hash(internal_id) * 31 + hash(provider_id),
         )
+        if data is not None:
+            asset.apply_extra_data(data)
 
-        if data and isinstance(data, dict):
-            asset.bundle_name = data.get("bundle_name", "")
-            asset.bundle_size = data.get("bundle_size", 0)
-            asset.crc = data.get("crc", "")
-            asset.hash = data.get("hash", "")
-            asset.common_info = data.get("common_info")
-            asset.data = data
-
-        if dependencies_offset != 0xFFFFFFFF:
-            try:
-                dependency_offsets = reader.read_offset_array(dependencies_offset)
-                dependencies = []
-
-                for dep_offset in dependency_offsets:
-                    dep_asset = self._read_binary_resource_location(reader, dep_offset)
-                    if dep_asset:
-                        dependencies.append(dep_asset)
-
-                asset.dependencies = dependencies if dependencies else None
-                asset.dependency_key = None
-            except Exception as e:
-                pass
-
+        # 先写入缓存再递归解析依赖，避免循环依赖导致无限递归
         reader.resource_cache[offset] = asset
+
+        if dependencies_offset != NULL_OFFSET:
+            dependency_offsets = reader.read_offset_array(dependencies_offset)
+            for dep_offset in dependency_offsets:
+                try:
+                    dep_asset = self._read_binary_resource_location(reader, dep_offset)
+                    if dep_asset is not None:
+                        dependencies.append(dep_asset)
+                except Exception as e:
+                    self._log(
+                        f"警告: 解析依赖位置失败 (parent=0x{offset:x}, dep=0x{dep_offset:x}): {e}"
+                    )
+
         return asset
 
-    def get_all_locations(self) -> List[AssetInfo]:
-        """获取所有资源位置的扁平列表"""
-        all_locations = []
+    def get_dependencies(self, asset: AssetInfo) -> List[AssetInfo]:
+        """统一获取资产的依赖列表（自动兼容 Binary dependencies 与 JSON dependency_key）"""
+        if asset.dependencies is not None:
+            return asset.dependencies
+        if asset.dependency_key is not None:
+            return self.resources.get(asset.dependency_key, [])
+        return []
+
+    def get_all_locations(
+        self, include_dependencies: bool = False, unique: bool = False
+    ) -> List[AssetInfo]:
+        """获取所有资源位置的扁平列表
+
+        Args:
+            include_dependencies: 是否递归包含二进制格式中仅挂载在 dependencies 下的位置
+            unique: 是否按对象身份去重
+        """
+        all_locations: List[AssetInfo] = []
+        seen: Optional[Set[int]] = set() if (unique or include_dependencies) else None
+
+        def _append(loc: AssetInfo) -> None:
+            if seen is not None:
+                obj_id = id(loc)
+                if obj_id in seen:
+                    return
+                seen.add(obj_id)
+            all_locations.append(loc)
+            if include_dependencies and loc.dependencies:
+                for dep in loc.dependencies:
+                    _append(dep)
+
         for locations in self.resources.values():
-            all_locations.extend(locations)
+            for loc in locations:
+                _append(loc)
         return all_locations
 
     def get_asset_list(self) -> List[Dict[str, Any]]:
         """获取详细的资产列表（扁平化）"""
-        asset_list = []
-        all_locations = self.get_all_locations()
-
-        for asset in all_locations:
-            data_dict = None
-            if asset.data and isinstance(asset.data, dict):
-                data_dict = asset.data.copy()
-                if "common_info" in data_dict and isinstance(
-                    data_dict["common_info"], CommonInfo
-                ):
-                    data_dict["common_info"] = data_dict["common_info"].to_dict()
-
-            asset_info = {
-                "internal_id": asset.internal_id,
-                "provider_id": asset.provider_id,
-                "primary_key": asset.primary_key,
-                "dependency_hash_code": asset.dependency_hash_code,
-                "dependency_key": (
-                    str(asset.dependency_key)
-                    if asset.dependency_key is not None
-                    else None
-                ),
-                "bundle_name": asset.bundle_name,
-                "bundle_size": asset.bundle_size,
-                "crc": asset.crc,
-                "hash": asset.hash,
-                "hash_code": asset.hash_code,
-                "resource_type": (
-                    asset.resource_type.to_dict() if asset.resource_type else None
-                ),
-                "common_info": (
-                    asset.common_info.to_dict() if asset.common_info else None
-                ),
-                "data": data_dict,
-            }
-            if asset.dependencies:
-                asset_info["dependencies"] = [
-                    {
-                        "internal_id": dep.internal_id,
-                        "provider_id": dep.provider_id,
-                        "primary_key": dep.primary_key,
-                    }
-                    for dep in asset.dependencies
-                ]
-
-            asset_list.append(asset_info)
-
-        return asset_list
+        return [asset.to_dict() for asset in self.get_all_locations()]
 
     def get_resources_dict(self) -> Dict[str, List[Dict[str, Any]]]:
-        """获取资源字典（保持key->locations结构）"""
-        result = {}
-        for key, locations in self.resources.items():
-            key_str = str(key)
-            result[key_str] = []
-
-            for asset in locations:
-                data_dict = None
-                if asset.data and isinstance(asset.data, dict):
-                    data_dict = asset.data.copy()
-                    if "common_info" in data_dict and isinstance(
-                        data_dict["common_info"], CommonInfo
-                    ):
-                        data_dict["common_info"] = data_dict["common_info"].to_dict()
-
-                asset_info = {
-                    "internal_id": asset.internal_id,
-                    "provider_id": asset.provider_id,
-                    "primary_key": asset.primary_key,
-                    "dependency_hash_code": asset.dependency_hash_code,
-                    "dependency_key": (
-                        str(asset.dependency_key)
-                        if asset.dependency_key is not None
-                        else None
-                    ),
-                    "bundle_name": asset.bundle_name,
-                    "bundle_size": asset.bundle_size,
-                    "crc": asset.crc,
-                    "hash": asset.hash,
-                    "hash_code": asset.hash_code,
-                    "resource_type": (
-                        asset.resource_type.to_dict() if asset.resource_type else None
-                    ),
-                    "common_info": (
-                        asset.common_info.to_dict() if asset.common_info else None
-                    ),
-                    "data": data_dict,
-                }
-                if asset.dependencies:
-                    asset_info["dependencies"] = [
-                        {
-                            "internal_id": dep.internal_id,
-                            "provider_id": dep.provider_id,
-                            "primary_key": dep.primary_key,
-                        }
-                        for dep in asset.dependencies
-                    ]
-
-                result[key_str].append(asset_info)
-
-        return result
+        """获取资源字典（保持 key -> locations 结构）"""
+        return {
+            str(key): [asset.to_dict() for asset in locations]
+            for key, locations in self.resources.items()
+        }
 
     def export_to_json(
-        self, output_path: str = "assets.json", flat_structure: bool = True
-    ):
+        self,
+        output_path: Union[str, os.PathLike] = "assets.json",
+        flat_structure: bool = True,
+    ) -> str:
         """
         导出所有资产信息到JSON文件
 
@@ -967,30 +1594,30 @@ class UnityCatalogReader:
             output_path: 输出文件路径
             flat_structure: True=扁平化资产列表, False=保持key->locations结构
         """
-        if flat_structure:
-            all_assets = self.get_asset_list()
-            assets_data = all_assets
-        else:
-            assets_data = self.get_resources_dict()
-            all_assets = self.get_asset_list()
+        output_str = os.fspath(output_path)
 
-        provider_stats = {}
-        for asset in all_assets:
-            provider_type = (
-                asset["provider_id"].split(".")[-1]
-                if "." in asset["provider_id"]
-                else asset["provider_id"]
-            )
-            provider_stats[provider_type] = provider_stats.get(provider_type, 0) + 1
+        provider_stats: Dict[str, int] = {}
+        total_locations = 0
+        for locations in self.resources.values():
+            total_locations += len(locations)
+            for asset in locations:
+                pid = asset.provider_id
+                provider_type = pid.rsplit(".", 1)[-1] if "." in pid else pid
+                provider_stats[provider_type] = provider_stats.get(provider_type, 0) + 1
+
+        assets_data: Any = (
+            self.get_asset_list() if flat_structure else self.get_resources_dict()
+        )
 
         export_data = {
             "catalog_info": {
                 "version": self.version,
+                "file_type": self.file_type.name.lower(),
                 "locator_id": self.locator_id,
                 "build_result_hash": self.build_result_hash,
                 "total_resource_keys": len(self.resources),
-                "total_locations": len(all_assets),
-                "export_timestamp": __import__("datetime").datetime.now().isoformat(),
+                "total_locations": total_locations,
+                "export_timestamp": datetime.now().isoformat(),
                 "structure_type": "flat" if flat_structure else "grouped",
             },
             "provider_data": {
@@ -1004,30 +1631,48 @@ class UnityCatalogReader:
                     if self.scene_provider_data
                     else None
                 ),
-                "resource_providers": (
-                    [rp.to_dict() for rp in self.resource_provider_data]
-                    if self.resource_provider_data
-                    else []
-                ),
+                "resource_providers": [
+                    rp.to_dict() for rp in self.resource_provider_data
+                ],
             },
             "statistics": {"provider_types": provider_stats},
             "assets" if flat_structure else "resources": assets_data,
         }
-        with open(output_path, "w", encoding="utf-8") as f:
+        with open(output_str, "w", encoding="utf-8") as f:
             json.dump(export_data, f, ensure_ascii=False, indent=2)
 
-        print(f"已保存到{output_path}")
-        return output_path
+        self._log(f"已保存到{output_str}")
+        return output_str
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Unity Addressables Catalog 读取与导出工具（支持 JSON 及 Binary v1/v2/v3）"
+    )
+    parser.add_argument("catalog_path", help="catalog 文件路径（.json 或 .bin）")
+    parser.add_argument(
+        "output_path",
+        nargs="?",
+        default="assets.json",
+        help="输出 JSON 文件名（默认: assets.json）",
+    )
+    parser.add_argument(
+        "--grouped",
+        action="store_true",
+        help="按 key -> locations 分组结构导出（默认扁平列表）",
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="静默模式，不打印解析进度信息",
+    )
+    args = parser.parse_args(argv)
+
+    reader = UnityCatalogReader(args.catalog_path, verbose=not args.quiet)
+    reader.export_to_json(args.output_path, flat_structure=not args.grouped)
+    return 0
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print(
-            "用法: python unity_catalog_reader.py <catalog文件路径> [输出文件名(默认: assets.json)]"
-        )
-        sys.exit(1)
-
-    catalog_path = sys.argv[1]
-    output_path = sys.argv[2] if len(sys.argv) >= 3 else "assets.json"
-    reader = UnityCatalogReader(catalog_path)
-    reader.export_to_json(output_path)
+    sys.exit(main())
